@@ -46,18 +46,18 @@ impl SimplePluginCommand for FromParquet {
     fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
-                description: "Convert from .parquet binary into table".into(),
-                example: "open --raw file.parquet | from parquet".into(),
+                description: "Convert from .parquet binary into table",
+                example: "open --raw file.parquet | from parquet",
                 result: None,
             },
             Example {
-                description: "Convert from .parquet binary into table".into(),
-                example: "open file.parquet".into(),
+                description: "Convert from .parquet binary into table",
+                example: "open file.parquet",
                 result: None,
             },
             Example {
-                description: "Convert metadata from .parquet binary into table".into(),
-                example: "open -r file.parquet | from parquet --metadata".into(),
+                description: "Convert metadata from .parquet binary into table",
+                example: "open -r file.parquet | from parquet --metadata",
                 result: None,
             },
         ]
@@ -76,13 +76,10 @@ impl SimplePluginCommand for FromParquet {
                 true => crate::from_parquet::metadata_from_parquet_bytes(val.to_vec(), span),
                 false => crate::from_parquet::from_parquet_bytes(val.to_vec(), span),
             },
-            v => {
-                return Err(LabeledError::new(format!(
-                    "requires binary input, got {}",
-                    v.get_type()
-                ))
-                .with_label("Expected binary from pipeline", call.head));
-            }
+            v => Err(
+                LabeledError::new(format!("requires binary input, got {}", v.get_type()))
+                    .with_label("Expected binary from pipeline", call.head),
+            ),
         }
     }
 }
@@ -93,7 +90,7 @@ impl SimplePluginCommand for ToParquet {
     type Plugin = ParquetPlugin;
 
     fn name(&self) -> &str {
-        "to parquet".into()
+        "to parquet"
     }
 
     fn description(&self) -> &str {
@@ -111,13 +108,13 @@ impl SimplePluginCommand for ToParquet {
     fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
-                description: "Convert from table into parquet binary".into(),
-                example: "[{a:1}, {a: 2}] | to parquet".into(),
+                description: "Convert from table into parquet binary",
+                example: "[{a:1}, {a: 2}] | to parquet",
                 result: None,
             },
             Example {
-                description: "Store as parquet file".into(),
-                example: "[{a:1}, {a: 2}] | save file.parquet".into(),
+                description: "Store as parquet file",
+                example: "[{a:1}, {a: 2}] | save file.parquet",
                 result: None,
             },
         ]
@@ -133,17 +130,14 @@ impl SimplePluginCommand for ToParquet {
         let span = input.span();
         match input {
             Value::List { vals, .. } => crate::from_parquet::to_parquet_bytes(vals, span),
-            v => {
-                return Err(LabeledError::new(format!(
-                    "requires table input, got {}",
-                    v.get_type()
-                ))
-                .with_label("Expected table from pipeline", call.head));
-            }
+            v => Err(
+                LabeledError::new(format!("requires table input, got {}", v.get_type()))
+                    .with_label("Expected table from pipeline", call.head),
+            ),
         }
     }
 }
 
 fn main() {
-    serve_plugin(&mut ParquetPlugin, MsgPackSerializer {});
+    serve_plugin(&ParquetPlugin, MsgPackSerializer {});
 }

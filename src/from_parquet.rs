@@ -1,8 +1,9 @@
 use bytes::Bytes;
-use chrono::{DateTime, Duration, FixedOffset, TimeZone};
 use nu_protocol::Type as NuType;
 use nu_protocol::record::Columns;
-use nu_protocol::{LabeledError, Record, ShellError, Span, Value, record};
+use nu_protocol::{
+    DateTime, LabeledError, Record, ShellError, Span, Value, jiff::tz::Offset, record,
+};
 use parquet::basic::Repetition;
 use parquet::basic::{ConvertedType, LogicalType, TimeUnit, Type as PhysicalType};
 use parquet::column::writer::ColumnWriter;
@@ -16,17 +17,29 @@ use parquet::record::{Field, Row};
 use parquet::schema::types::{SchemaDescriptor, Type};
 use std::convert::TryInto;
 use std::io::Cursor;
-use std::ops::Add;
 use std::sync::Arc;
 
+const SECONDS_PER_DAY: i64 = 86_400;
+
+/// A date column's value, or an error value when it is past the dates Nushell can hold.
+fn date_value(date: Option<DateTime>, span: Span) -> Value {
+    date.map_or_else(
+        || {
+            Value::error(
+                ShellError::CantConvert {
+                    to_type: "datetime".into(),
+                    from_type: "parquet date".into(),
+                    span,
+                    help: Some("the date is outside the range Nushell supports".into()),
+                },
+                span,
+            )
+        },
+        |date| Value::date(date, span),
+    )
+}
+
 fn convert_to_nu(field: &Field, span: Span) -> Value {
-    let epoch: DateTime<FixedOffset> = match FixedOffset::west_opt(0)
-        .expect("This should never fail, said the naive person.")
-        .with_ymd_and_hms(1970, 1, 1, 0, 0, 0)
-    {
-        chrono::LocalResult::Single(dt) => dt,
-        _ => panic!("This should never fail, said the other naive person."),
-    };
     match field {
         Field::Null => Value::nothing(span),
         Field::Bool(b) => Value::bool(*b, span),
@@ -56,18 +69,17 @@ fn convert_to_nu(field: &Field, span: Span) -> Value {
         Field::Double(f) => Value::float(*f, span),
         Field::Str(s) => Value::string(s, span),
         Field::Bytes(bytes) => Value::binary(bytes.data().to_vec(), span),
-        Field::Date(days_since_epoch) => {
-            let val = epoch.add(Duration::days(*days_since_epoch as i64));
-            Value::date(val, span)
+        Field::Date(days) => date_value(
+            DateTime::from_unix_timestamp(i64::from(*days) * SECONDS_PER_DAY, 0, Offset::UTC),
+            span,
+        ),
+        Field::TimestampMillis(millis) => {
+            date_value(DateTime::from_unix_millis(*millis, Offset::UTC), span)
         }
-        Field::TimestampMillis(millis_since_epoch) => {
-            let val = epoch.add(Duration::milliseconds(*millis_since_epoch as i64));
-            Value::date(val, span)
-        }
-        Field::TimestampMicros(micros_since_epoch) => {
-            let val = epoch.add(Duration::microseconds(*micros_since_epoch as i64));
-            Value::date(val, span)
-        }
+        Field::TimestampMicros(micros) => date_value(
+            DateTime::from_unix_nanos(i128::from(*micros) * 1_000, Offset::UTC),
+            span,
+        ),
         Field::Decimal(d) => Value::string(decimal_to_string(d), span),
         Field::Group(row) => {
             let val = Record::from_iter(
@@ -90,7 +102,7 @@ fn convert_to_nu(field: &Field, span: Span) -> Value {
             unimplemented!("Maps not supported yet")
         }
         Field::TimeMillis(millis) => Value::duration((*millis * 1_000_000) as i64, span),
-        Field::TimeMicros(micros) => Value::duration((*micros * 1000) as i64, span),
+        Field::TimeMicros(micros) => Value::duration(*micros * 1000, span),
     }
 }
 
@@ -137,7 +149,7 @@ fn decimal_to_string(decimal: &Decimal) -> String {
         let mut s = String::new();
         s.push_str("0.");
         for _ in 0..(decimal.scale() as usize - str.len()) {
-            s.push_str("0");
+            s.push('0');
         }
         s.push_str(&str);
         s
@@ -187,7 +199,7 @@ pub fn metadata_from_parquet_bytes(bytes: Vec<u8>, span: Span) -> Result<Value, 
             let rec = record!(
                 "version" => Value::int(file_metadata.version() as i64, span),
                 "creator" => Value::string(file_metadata.created_by().unwrap_or(""), span),
-                "num_rows" => Value::int(file_metadata.num_rows() as i64, span),
+                "num_rows" => Value::int(file_metadata.num_rows(), span),
                 "key_values" => key_value_metadata_to_value(file_metadata.key_value_metadata(), span),
                 "schema" => schema_descriptor_to_value(file_metadata.schema_descr(), span),
                 "row_groups" => row_groups_to_value(metadata.row_groups(), span)
@@ -343,43 +355,35 @@ fn time_unit_to_string(unit: TimeUnit) -> String {
 
 fn row_groups_to_value(row_groups: &[RowGroupMetaData], span: Span) -> Value {
     let mut vals = Record::new();
-    for (_, row_group) in row_groups.iter().enumerate() {
+    for row_group in row_groups {
         vals.push(
             "num_rows".to_string(),
-            Value::int(row_group.num_rows() as i64, span),
+            Value::int(row_group.num_rows(), span),
         );
         vals.push(
             "total_byte_size".to_string(),
-            Value::int(row_group.total_byte_size() as i64, span),
+            Value::int(row_group.total_byte_size(), span),
         );
     }
     Value::record(vals, span)
 }
 
-pub fn to_parquet_bytes(table: &Vec<Value>, span: Span) -> Result<Value, LabeledError> {
+pub fn to_parquet_bytes(table: &[Value], span: Span) -> Result<Value, LabeledError> {
     let first_record = match table.first() {
-        Some(Value::Record {
-            val,
-            internal_span: _,
-            ..
-        }) => val,
+        Some(Value::Record { val, .. }) => val,
         Some(_) => return Err(LabeledError::new("Not a Table")),
         None => return Err(LabeledError::new("Empty table")),
     };
 
-    let schema = infer_schema(&first_record)?;
+    let schema = infer_schema(first_record)?;
 
     // TODO use streaming plugin's protocol instead of doing everything at once?
     let mut output_buffer = Vec::new();
 
     let records = table
-        .into_iter()
+        .iter()
         .map(|r| match r {
-            Value::Record {
-                val,
-                internal_span: _,
-                ..
-            } => Ok(val.clone().into_owned()), // TODO return &Record ?
+            Value::Record { val, .. } => Ok(val.clone().into_owned()), // TODO return &Record ?
             _ => Err(LabeledError::new("Not a table")),
         })
         .collect::<Result<Vec<_>, LabeledError>>()?;
@@ -393,15 +397,15 @@ pub fn to_parquet_bytes(table: &Vec<Value>, span: Span) -> Result<Value, Labeled
 fn write_records_to_parquet(
     schema: Type,
     mut columns: Columns,
-    records: &Vec<Record>,
+    records: &[Record],
     cursor: Cursor<&mut Vec<u8>>,
 ) -> Result<(), LabeledError> {
     let props = Arc::new(WriterProperties::builder().build());
     let mut writer = SerializedFileWriter::new(cursor, Arc::new(schema), props)
-        .map_err(|e| LabeledError::new(format!("Cannot create file writer: {}", e.to_string())))?;
+        .map_err(|e| LabeledError::new(format!("Cannot create file writer: {}", e)))?;
     let mut row_writer = writer
         .next_row_group()
-        .map_err(|e| LabeledError::new(format!("Cannot create row writer: {}", e.to_string())))?;
+        .map_err(|e| LabeledError::new(format!("Cannot create row writer: {}", e)))?;
 
     while let Some(mut col_writer) = row_writer
         .next_column()
@@ -409,7 +413,7 @@ fn write_records_to_parquet(
     {
         let column_name = columns.next().ok_or(LabeledError::new("No more column"))?;
         let column_data = records
-            .into_iter()
+            .iter()
             .map(|r| {
                 r.get(column_name)
                     .ok_or(LabeledError::new("No data in column"))
@@ -454,7 +458,7 @@ fn write_records_to_parquet(
                 let values = column_data
                     .map(|v| {
                         v.as_str()
-                            .map(|s| ByteArray::from(s))
+                            .map(ByteArray::from)
                             .map_err(|_| LabeledError::new("Cannot convert to byte array"))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
@@ -483,7 +487,7 @@ fn infer_schema(record: &Record) -> Result<Type, LabeledError> {
         .into_iter()
         .map(|(column, value)| value_to_type(column, value))
         // .map(Arc::new)
-        .map(|t| t.map(|i| Arc::new(i)))
+        .map(|t| t.map(Arc::new))
         .collect::<Result<_, _>>()?;
     let schema = Type::group_type_builder("schema")
         .with_fields(types)
@@ -525,6 +529,30 @@ mod tests {
     use parquet::data_type::ByteArray;
     use parquet::file::reader::FileReader;
     use parquet::file::serialized_reader::SerializedFileReader;
+
+    #[test]
+    fn dates_and_timestamps_become_utc_dates() {
+        let span = Span::test_data();
+        let cases = [
+            (Field::Date(19_000), "2022-01-08T00:00:00Z"),
+            (Field::Date(-1), "1969-12-31T00:00:00Z"),
+            (Field::TimestampMillis(-1), "1969-12-31T23:59:59.999Z"),
+            (
+                Field::TimestampMicros(1_641_600_000_000_001),
+                "2022-01-08T00:00:00.000001Z",
+            ),
+        ];
+        for (field, expected) in cases {
+            let expected = DateTime::parse_rfc3339(expected).expect("valid date");
+            assert_eq!(convert_to_nu(&field, span), Value::test_date(expected));
+        }
+    }
+
+    #[test]
+    fn dates_out_of_range_become_error_values() {
+        let value = convert_to_nu(&Field::TimestampMillis(i64::MAX), Span::test_data());
+        assert!(value.is_error());
+    }
 
     #[test]
     fn test_decimal_to_string() {
